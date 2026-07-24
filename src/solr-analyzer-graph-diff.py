@@ -5,10 +5,15 @@ import csv
 import hashlib
 import itertools
 import json
+import os
 import re
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
+from datetime import datetime
 from difflib import SequenceMatcher
+from pathlib import Path
 
 
 # ----------------------------
@@ -982,6 +987,57 @@ def write_graphviz_dot(analyzers, edges, output_file):
         f.write("}\n")
 
 
+def find_dot_executable():
+    """
+    Locate the Graphviz dot executable from PATH or common Windows install paths.
+    """
+    candidates = []
+
+    dot_path = shutil.which("dot")
+    if dot_path:
+        candidates.append(dot_path)
+
+    for base_dir in [
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        r"C:\Program Files\Graphviz\bin",
+        r"C:\Program Files (x86)\Graphviz\bin"
+    ]:
+        if base_dir:
+            candidates.append(str(Path(base_dir) / "Graphviz" / "bin" / "dot.exe"))
+            candidates.append(str(Path(base_dir) / "Graphviz" / "bin" / "dot"))
+
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return str(candidate)
+
+    return None
+
+
+def export_dot_to_png(dot_file, png_file):
+    """
+    Render the generated DOT file to PNG using Graphviz if available.
+    """
+    dot_executable = find_dot_executable()
+    if not dot_executable:
+        print("Graphviz 'dot' executable not found; skipped PNG export.")
+        return False
+
+    result = subprocess.run(
+        [dot_executable, "-Tpng", dot_file, "-o", png_file],
+        capture_output=True,
+        text=True,
+        check=False
+    )
+
+    if result.returncode != 0:
+        error_msg = result.stderr.strip() or result.stdout.strip() or "unknown Graphviz error"
+        print(f"Failed to export PNG from {dot_file}: {error_msg}")
+        return False
+
+    return True
+
+
 def write_markdown_report(analyzers, edges, components, output_file):
     """
     Human-readable report.
@@ -1094,7 +1150,9 @@ def main():
 
     parser.add_argument(
         "schema",
-        help="Path to Solr schema.xml"
+        nargs="?",
+        default=str(Path(__file__).resolve().parents[1] / "data" / "sample-schema.xml"),
+        help="Path to Solr schema.xml. Default: data/sample-schema.xml"
     )
 
     parser.add_argument(
@@ -1112,11 +1170,26 @@ def main():
 
     parser.add_argument(
         "--prefix",
-        default="solr_analyzer",
-        help="Output file prefix. Default: solr_analyzer"
+        default=None,
+        help="Output file prefix. A short date/time stamp will be appended in dd-mmm-yy_24HHMISS format."
     )
 
     args = parser.parse_args()
+
+    timestamp = datetime.now().strftime("%d-%b-%y_%H%M%S")
+    repo_root = Path(__file__).resolve().parents[1]
+    prefix_arg = args.prefix or "solr_analyzer"
+    prefix_path = Path(prefix_arg)
+
+    if prefix_path.is_absolute():
+        output_prefix = prefix_path
+    elif prefix_path.parent == Path("."):
+        output_prefix = repo_root / "data" / "output" / prefix_path.name
+    else:
+        output_prefix = repo_root / prefix_path
+
+    output_prefix = output_prefix.parent / f"{output_prefix.name}_{timestamp}"
+    output_prefix.parent.mkdir(parents=True, exist_ok=True)
 
     analyzers = load_analyzers(args.schema)
 
@@ -1128,18 +1201,20 @@ def main():
 
     components = connected_components(analyzers, edges)
 
-    nodes_csv = f"{args.prefix}_nodes.csv"
-    edges_csv = f"{args.prefix}_graph_edges.csv"
-    clusters_csv = f"{args.prefix}_clusters.csv"
-    candidates_csv = f"{args.prefix}_consolidation_candidates.csv"
-    dot_file = f"{args.prefix}_graph.dot"
-    markdown_file = f"{args.prefix}_report.md"
+    nodes_csv = f"{output_prefix}_nodes.csv"
+    edges_csv = f"{output_prefix}_graph_edges.csv"
+    clusters_csv = f"{output_prefix}_clusters.csv"
+    candidates_csv = f"{output_prefix}_consolidation_candidates.csv"
+    dot_file = f"{output_prefix}_graph.dot"
+    png_file = f"{output_prefix}_graph.png"
+    markdown_file = f"{output_prefix}_report.md"
 
     write_nodes_csv(analyzers, nodes_csv)
     write_edges_csv(edges, edges_csv)
     write_components_csv(components, clusters_csv)
     write_consolidation_candidates_csv(edges, candidates_csv, min_score=55)
     write_graphviz_dot(analyzers, edges, dot_file)
+    export_dot_to_png(dot_file, png_file)
     write_markdown_report(analyzers, edges, components, markdown_file)
 
     print("Generated:")
@@ -1148,6 +1223,8 @@ def main():
     print(f"  {clusters_csv}")
     print(f"  {candidates_csv}")
     print(f"  {dot_file}")
+    if Path(png_file).exists():
+        print(f"  {png_file}")
     print(f"  {markdown_file}")
 
 
