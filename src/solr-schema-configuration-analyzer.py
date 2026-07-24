@@ -152,4 +152,5 @@ pd.DataFrame(rows).sort_values(
     index=False
 )
 
+#TODO: Add a main function that accepts an input schema file (default to data/sample-schema.xml), and optional output path (default to local data/output/similar-analyzers-{CURRENT-DATE-TIME}.csv)
 print("Done")
