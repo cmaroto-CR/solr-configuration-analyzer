@@ -418,6 +418,142 @@ def classify_difference(a, b):
 
     return "SIMILAR_ANALYZER"
 
+def consolidation_score(edge_context):
+    """
+    Assign a 0-100 score representing how strong the consolidation opportunity is.
+
+    Higher score = stronger candidate for consolidation or shared analyzer-family governance.
+    """
+
+    relationship = edge_context["relationship"]
+    structure_similarity = edge_context["structure_similarity"]
+    full_similarity = edge_context["full_similarity"]
+    filter_ordered_similarity = edge_context["filter_ordered_similarity"]
+    filter_jaccard_similarity = edge_context["filter_jaccard_similarity"]
+
+    base_scores = {
+        "EXACT_MATCH": 100,
+        "SAME_STRUCTURE_DIFFERENT_PARAMS": 95,
+        "FILTER_PARAMS_ONLY_DIFFERENCE": 90,
+        "TOKENIZER_ONLY_DIFFERENCE": 85,
+        "TOKENIZER_AND_FILTER_PARAMS_DIFFERENCE": 80,
+        "CHAR_FILTER_ONLY_DIFFERENCE": 78,
+        "ONE_FILTER_DIFFERENCE": 72,
+        "SAME_FILTER_CLASSES_DIFFERENT_TOKENIZER_OR_PARAMS": 68,
+        "SAME_TOKENIZER_RELATED_FILTER_CHAIN": 55,
+        "SIMILAR_ANALYZER": 40
+    }
+
+    score = base_scores.get(relationship, 0)
+
+    # Similarity bonus for non-exact relationships.
+    if relationship not in {
+        "EXACT_MATCH",
+        "SAME_STRUCTURE_DIFFERENT_PARAMS",
+        "FILTER_PARAMS_ONLY_DIFFERENCE"
+    }:
+        if structure_similarity >= 0.95:
+            score += 8
+        elif structure_similarity >= 0.90:
+            score += 5
+        elif structure_similarity >= 0.85:
+            score += 3
+
+        if filter_ordered_similarity >= 0.95:
+            score += 5
+        elif filter_ordered_similarity >= 0.85:
+            score += 3
+
+        if filter_jaccard_similarity >= 0.95:
+            score += 3
+
+    # Penalize low full similarity when structure is only loosely related.
+    if full_similarity < 0.60 and structure_similarity < 0.75:
+        score -= 10
+
+    return max(0, min(100, round(score)))
+
+
+def consolidation_tier(score):
+    """
+    Map numeric score to an actionable tier.
+    """
+    if score >= 95:
+        return "Tier 1 - Immediate consolidation"
+    if score >= 85:
+        return "Tier 2 - Strong consolidation candidate"
+    if score >= 70:
+        return "Tier 3 - Analyzer-family candidate"
+    if score >= 55:
+        return "Tier 4 - Governance/documentation candidate"
+    return "Tier 5 - Low consolidation value"
+
+
+def consolidation_recommendation(relationship, score):
+    """
+    Human-readable recommendation.
+    """
+
+    if relationship == "EXACT_MATCH":
+        return (
+            "Consolidate. Analyzer chains and parameters are identical. "
+            "Consider replacing duplicate fieldTypes with a shared base fieldType."
+        )
+
+    if relationship == "SAME_STRUCTURE_DIFFERENT_PARAMS":
+        return (
+            "Create a shared analyzer template or base family. "
+            "Keep parameterized resources separate only if they support different vocabularies, locales, or business rules."
+        )
+
+    if relationship == "FILTER_PARAMS_ONLY_DIFFERENCE":
+        return (
+            "Review filter parameters. If parameter differences are resource-file or locale differences, "
+            "standardize through managed resources or naming conventions."
+        )
+
+    if relationship == "TOKENIZER_ONLY_DIFFERENCE":
+        return (
+            "Strong family candidate. Filters are aligned and only tokenizer behavior differs. "
+            "Document as one analyzer family with tokenizer variants."
+        )
+
+    if relationship == "TOKENIZER_AND_FILTER_PARAMS_DIFFERENCE":
+        return (
+            "Likely same analyzer family. Review tokenizer intent and parameter differences before consolidation."
+        )
+
+    if relationship == "CHAR_FILTER_ONLY_DIFFERENCE":
+        return (
+            "Keep specialized variant if char filtering handles source-specific content such as HTML or cleanup rules. "
+            "Otherwise move common tokenizer and filters into a shared base pattern."
+        )
+
+    if relationship == "ONE_FILTER_DIFFERENCE":
+        return (
+            "Review whether the additional, missing, or replaced filter is intentional. "
+            "Good documentation or template-consolidation candidate."
+        )
+
+    if relationship == "SAME_FILTER_CLASSES_DIFFERENT_TOKENIZER_OR_PARAMS":
+        return (
+            "Potential analyzer family. Same filter classes indicate shared purpose, but tokenizer or parameters may justify separation."
+        )
+
+    if relationship == "SAME_TOKENIZER_RELATED_FILTER_CHAIN":
+        return (
+            "Related analyzer design. Usually not an immediate consolidation candidate, "
+            "but useful for governance, naming, and analyzer-family documentation."
+        )
+
+    if score >= 55:
+        return (
+            "Low-to-medium consolidation value. Review manually before changing schema behavior."
+        )
+
+    return (
+        "Low consolidation value. Keep separate unless business requirements indicate otherwise."
+    )
 
 def build_component_diff(a, b):
     """
@@ -511,6 +647,18 @@ def build_edges(analyzers, min_similarity=0.72, include_cross_analyzer_types=Tru
 
         relationship = classify_difference(a, b)
 
+        score_context = {
+            "relationship": relationship,
+            "full_similarity": full_similarity,
+            "structure_similarity": structure_similarity,
+            "filter_ordered_similarity": filter_ordered_similarity,
+            "filter_jaccard_similarity": filter_jaccard_similarity
+        }
+
+        score = consolidation_score(score_context)
+        tier = consolidation_tier(score)
+        recommendation = consolidation_recommendation(relationship, score)
+
         # Keep high-value classifications even if similarity threshold is lower.
         important_relationships = {
             "EXACT_MATCH",
@@ -542,10 +690,16 @@ def build_edges(analyzers, min_similarity=0.72, include_cross_analyzer_types=Tru
             "target_field_type": b["field_type"],
             "target_analyzer_type": b["analyzer_type"],
             "relationship": relationship,
+
+            "consolidation_score": score,
+            "consolidation_tier": tier,
+            "consolidation_recommendation": recommendation,
+
             "full_similarity": round(full_similarity, 4),
             "structure_similarity": round(structure_similarity, 4),
             "filter_ordered_similarity": round(filter_ordered_similarity, 4),
             "filter_jaccard_similarity": round(filter_jaccard_similarity, 4),
+
             "tokenizer_a": diff["tokenizer_a"],
             "tokenizer_b": diff["tokenizer_b"],
             "filters_a": " > ".join(diff["filter_classes_a"]),
@@ -634,11 +788,17 @@ def write_edges_csv(edges, output_file):
         "source_analyzer_type",
         "target_field_type",
         "target_analyzer_type",
+
         "relationship",
+        "consolidation_score",
+        "consolidation_tier",
+        "consolidation_recommendation",
+
         "full_similarity",
         "structure_similarity",
         "filter_ordered_similarity",
         "filter_jaccard_similarity",
+
         "tokenizer_a",
         "tokenizer_b",
         "char_filters_a",
@@ -677,6 +837,55 @@ def write_components_csv(components, output_file):
                 "nodes": ", ".join(component)
             })
 
+def write_consolidation_candidates_csv(edges, output_file, min_score=55):
+    """
+    Create a prioritized consolidation report.
+
+    This is the main executive/actionable output:
+      highest score first,
+      strongest relationships first.
+    """
+
+    candidate_edges = [
+        edge for edge in edges
+        if int(edge.get("consolidation_score", 0)) >= min_score
+    ]
+
+    candidate_edges = sorted(
+        candidate_edges,
+        key=lambda e: (
+            -int(e.get("consolidation_score", 0)),
+            e.get("relationship", ""),
+            e.get("source", ""),
+            e.get("target", "")
+        )
+    )
+
+    fields = [
+        "consolidation_score",
+        "consolidation_tier",
+        "relationship",
+        "source",
+        "target",
+        "source_field_type",
+        "source_analyzer_type",
+        "target_field_type",
+        "target_analyzer_type",
+        "structure_similarity",
+        "full_similarity",
+        "tokenizer_a",
+        "tokenizer_b",
+        "only_filters_in_a",
+        "only_filters_in_b",
+        "consolidation_recommendation"
+    ]
+
+    with open(output_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+
+        for edge in candidate_edges:
+            writer.writerow({k: edge.get(k, "") for k in fields})
 
 def dot_safe(value):
     """
@@ -707,6 +916,24 @@ def relationship_color(relationship):
 
     return colors.get(relationship, "gray60")
 
+def score_penwidth(score):
+    """
+    Graphviz edge thickness based on consolidation opportunity.
+    """
+    try:
+        score = int(score)
+    except Exception:
+        return 1
+
+    if score >= 95:
+        return 5
+    if score >= 85:
+        return 4
+    if score >= 70:
+        return 3
+    if score >= 55:
+        return 2
+    return 1
 
 def write_graphviz_dot(analyzers, edges, output_file):
     """
@@ -736,14 +963,20 @@ def write_graphviz_dot(analyzers, edges, output_file):
 
         for edge in edges:
             color = relationship_color(edge["relationship"])
+            penwidth = score_penwidth(edge.get("consolidation_score", 0))
+
             label = (
                 f"{edge['relationship']}\\n"
+                f"score={edge.get('consolidation_score', '')}\\n"
                 f"struct={edge['structure_similarity']}"
             )
 
             f.write(
                 f'  "{dot_safe(edge["source"])}" -- "{dot_safe(edge["target"])}" '
-                f'[label="{dot_safe(label)}", color="{color}", fontcolor="{color}"];\n'
+                f'[label="{dot_safe(label)}", '
+                f'color="{color}", '
+                f'fontcolor="{color}", '
+                f'penwidth="{penwidth}"];\n'
             )
 
         f.write("}\n")
@@ -757,6 +990,11 @@ def write_markdown_report(analyzers, edges, components, output_file):
 
     for edge in edges:
         relationship_counts[edge["relationship"]] += 1
+
+    tier_counts = defaultdict(int)
+
+    for edge in edges:
+        tier_counts[edge.get("consolidation_tier", "Unknown")] += 1
 
     top_edges = sorted(
         edges,
@@ -779,6 +1017,13 @@ def write_markdown_report(analyzers, edges, components, output_file):
         f.write("| Relationship | Count |\n")
         f.write("|---|---:|\n")
 
+        f.write("\n## Consolidation Tier Counts\n\n")
+        f.write("| Tier | Count |\n")
+        f.write("|---|---:|\n")
+
+        for tier, count in sorted(tier_counts.items()):
+            f.write(f"| {tier} | {count} |\n")
+
         for rel, count in sorted(relationship_counts.items()):
             f.write(f"| {rel} | {count} |\n")
 
@@ -792,12 +1037,33 @@ def write_markdown_report(analyzers, edges, components, output_file):
                 f"{', '.join(component)} |\n"
             )
 
-        f.write("\n## Top Difference Edges\n\n")
+        f.write("\n## Top Consolidation Candidates\n\n")
         f.write(
-            "| Source | Target | Relationship | Structure Similarity | "
-            "Full Similarity | Tokenizer A | Tokenizer B |\n"
+            "| Score | Tier | Source | Target | Relationship | "
+            "Structure Similarity | Full Similarity | Recommendation |\n"
         )
-        f.write("|---|---|---|---:|---:|---|---|\n")
+        f.write("|---:|---|---|---|---|---:|---:|---|\n")
+
+        top_candidates = sorted(
+            edges,
+            key=lambda e: (
+                -int(e.get("consolidation_score", 0)),
+                e.get("relationship", ""),
+                e.get("source", "")
+            )
+        )
+
+        for edge in top_candidates[:100]:
+            f.write(
+                f"| {edge.get('consolidation_score', '')} | "
+                f"{edge.get('consolidation_tier', '')} | "
+                f"{edge['source']} | "
+                f"{edge['target']} | "
+                f"{edge['relationship']} | "
+                f"{edge['structure_similarity']} | "
+                f"{edge['full_similarity']} | "
+                f"{edge.get('consolidation_recommendation', '').replace('|', '/')} |\n"
+            )
 
         for edge in top_edges[:100]:
             f.write(
@@ -865,12 +1131,14 @@ def main():
     nodes_csv = f"{args.prefix}_nodes.csv"
     edges_csv = f"{args.prefix}_graph_edges.csv"
     clusters_csv = f"{args.prefix}_clusters.csv"
+    candidates_csv = f"{args.prefix}_consolidation_candidates.csv"
     dot_file = f"{args.prefix}_graph.dot"
     markdown_file = f"{args.prefix}_report.md"
 
     write_nodes_csv(analyzers, nodes_csv)
     write_edges_csv(edges, edges_csv)
     write_components_csv(components, clusters_csv)
+    write_consolidation_candidates_csv(edges, candidates_csv, min_score=55)
     write_graphviz_dot(analyzers, edges, dot_file)
     write_markdown_report(analyzers, edges, components, markdown_file)
 
@@ -878,6 +1146,7 @@ def main():
     print(f"  {nodes_csv}")
     print(f"  {edges_csv}")
     print(f"  {clusters_csv}")
+    print(f"  {candidates_csv}")
     print(f"  {dot_file}")
     print(f"  {markdown_file}")
 
